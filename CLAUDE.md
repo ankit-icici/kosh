@@ -113,8 +113,8 @@ entry at a time, and each line of it is there for a reason:
   `PIN.busy`: `S.pin` is then an unchecked PIN, and each send would use up a wrong try.
 - `item.sent` is saved **before** the entry goes out, and stays until the entry is
   confirmed or the owner has been shown the warning (unlocked, page visible). If Kosh is
-  closed at any point, the next flush warns instead of sending it again (it used to be
-  counted twice). `waiting()` is what has never left the phone.
+  closed at any point, the next open warns, with or without a signal, instead of sending it
+  again (it used to be counted twice). `waiting()` is what has never left the phone.
 - A reply with `e.code` is a refused PIN. `checkAccess()` runs before anything touches the
   sheet, so that entry was certainly not written: the only sent entry that may be kept.
 - After a lost reply the sheet must answer a read before the next entry goes out, and

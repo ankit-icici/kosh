@@ -156,9 +156,23 @@ function flushOutbox() {
   if (!S.outbox.length || !canSend()) return Promise.resolve(!S.outbox.length);
   return (flushing = sendOutbox().finally(() => { flushing = null; }));
 }
+const drop = (gone) => { S.outbox = S.outbox.filter((i) => !gone.includes(i)); saveOutbox(); };
+const stillWaiting = () => (waiting().length ? `. ${entries(waiting().length)} still waiting` : '');
+/* Names the entries to check, then forgets them. Only when the warning can be read:
+   until then they stay marked, and the next chance warns. */
+function tellUnsure(lead = '') {
+  const unsure = S.outbox.filter((i) => i.sent);
+  if (!unsure.length || !S.pin || PIN.busy || document.visibilityState !== 'visible') return false;
+  toast(lead + 'Couldn’t confirm: ' + unsure.map((i) => i.label + (i.why ? ` (${i.why})` : '')).join(', ') +
+    ' — check the sheet before re-entering' + stillWaiting(), true);
+  drop(unsure);
+  return true;
+}
+/* The same outside a flush (during one, a marked entry may just be on its way).
+   Needs no signal: an entry that may be in the sheet must not look unsent. */
+const warnUnsure = () => !flushing && tellUnsure();
 async function sendOutbox() {
   let synced = 0, item;
-  const drop = (gone) => { S.outbox = S.outbox.filter((i) => !gone.includes(i)); saveOutbox(); };
   // checked before every entry: once Kosh locks or goes offline, the rest stay in the outbox
   while ((item = waiting()[0]) && canSend()) {
     item.sent = true; saveOutbox();      // saved first: if Kosh is closed now, it isn't sent twice
@@ -172,29 +186,22 @@ async function sendOutbox() {
       else if (!(canSend() && await refresh(true))) break;
     }
   }
-  // warn only when it can be read; until then these stay marked and the next flush warns
-  const seen = S.pin && !PIN.busy && document.visibilityState === 'visible';
-  const unsure = seen ? S.outbox.filter((i) => i.sent) : [];
   const ok = synced ? `Synced ${entries(synced)}` : '';
-  const left = waiting().length ? `. ${entries(waiting().length)} still waiting` : '';
-  if (unsure.length) {
-    toast((ok ? ok + '. ' : '') + 'Couldn’t confirm: ' + unsure.map((i) => i.label + (i.why ? ` (${i.why})` : '')).join(', ') +
-      ' — check the sheet before re-entering' + left, true);
-    drop(unsure);
-  } else if (ok) toast(ok + (left || ' ✓'));
+  const warned = tellUnsure(ok && ok + '. ');
+  if (!warned && ok) toast(ok + (stillWaiting() || ' ✓'));
   if (canSend()) refresh(true);
   renderIfCurrent();
-  return !unsure.length && !S.outbox.length;
+  return !warned && !S.outbox.length;
 }
 /* Send what is waiting, but only once the sheet has answered: a phone can say it is
    online with no working signal, and an entry sent into that can't be sent again. */
 async function catchUp(asked = false) {
   if (flushing) return flushing;
   if (await refresh(true)) return flushOutbox();
-  if (asked && S.pin) toast('Can’t reach your sheet right now. Nothing was sent.', true);
+  if (!warnUnsure() && asked && S.pin) toast('Can’t read your sheet right now. Nothing was sent.', true);
   return false;
 }
-const resume = () => { if (S.outbox.length && canSend()) catchUp(); };
+const resume = () => { if (S.outbox.length && S.pin && !PIN.busy) catchUp(); };
 addEventListener('online', resume);
 
 /* ─── data loading ─────────────────────────────────────────────────────── */
@@ -539,7 +546,7 @@ function startData() {
   S.model = cachedModel();
   route();
   (S.fys.length && S.cfg.fyId ? Promise.resolve() : loadFYs())
-    .then(() => refresh(!!S.model)).then((ok) => ok && flushOutbox());
+    .then(() => refresh(!!S.model)).then((ok) => (ok ? flushOutbox() : warnUnsure()));
   if (!S.scriptVersion) api('ping').then((d) => { S.scriptVersion = d.version; }).catch(() => {});
 }
 
@@ -1065,6 +1072,7 @@ function confirmSheet({ title, body, danger = 'Remove', onYes }) {
 /* Entries still waiting exist only on this phone, and signing out erases them:
    say how many, and offer to send them first. */
 function signOutSheet() {
+  warnUnsure();
   const n = S.outbox.length;
   if (!n) return confirmSheet({
     title: 'Sign out of this device?',
