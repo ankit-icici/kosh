@@ -245,7 +245,7 @@ const M = {
   rowSpent: (r) => r.cells.reduce((a, c) => a + (c.v || 0), 0),
 };
 
-const BUILD = '2026-12-27.1';
+const BUILD = '2026-12-27.2';
 
 /* ─── UI primitives: toast + bottom sheet ──────────────────────────────── */
 let toastT;
@@ -345,6 +345,20 @@ function lockApp(msg = '') {
   Object.assign(PIN, { mode: 'enter', first: '', digits: '', busy: false, msg, err: !!msg });
   location.hash = '#/';
   route();
+}
+/* Sign out of this device. Every app at ankit-icici.github.io shares one storage,
+   so remove only Kosh's own keys (all start with "kh.") — never clear() it. */
+function signOut() {
+  S.pin = null;                   // or the reload hides the page and keepPin() saves the PIN again
+  store.set = () => {};           // a reply still on the wire must not put figures back
+  for (const name of ['localStorage', 'sessionStorage']) {
+    try {
+      const box = window[name];
+      Object.keys(box).filter((k) => k.startsWith('kh.')).forEach((k) => box.removeItem(k));
+    } catch {}
+  }
+  location.hash = '#/';
+  location.reload();
 }
 function keepPin() {              // remembered for RELOCK_MS only (update reloads)
   try { if (S.pin) sessionStorage.setItem('kh.pin', JSON.stringify({ pin: S.pin, at: Date.now() })); } catch {}
@@ -1190,7 +1204,7 @@ function bindView(name, arg) {
         title: 'Sign out of this device?',
         body: 'Clears the saved figures and settings on this phone. Your Google Sheet and your PIN are untouched.',
         danger: 'Sign out',
-        onYes: () => { localStorage.clear(); try { sessionStorage.clear(); } catch {} location.hash = '#/'; location.reload(); },
+        onYes: signOut,
       });
     }
   };
