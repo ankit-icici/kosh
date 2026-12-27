@@ -42,7 +42,6 @@ const S = {
   logs: store.get('logs', []),
   outbox: store.get('outbox', []),
   loading: false,
-  syncing: false,
   inflight: 0,          // requests on the wire; an update never reloads under one
   scriptVersion: null,
   signedOut: false,     // set by signOut(): from then on nothing more is saved
@@ -142,29 +141,51 @@ function queueWrite(action, params, label) {
   S.outbox.push({ id: Date.now() + Math.random(), action, params, label, at: new Date().toISOString() });
   store.set('outbox', S.outbox);
 }
-async function flushOutbox() {
-  if (!S.pin || !S.outbox.length || S.syncing || isOffline()) return;   // locked: wait for the PIN
-  S.syncing = true;
-  const batch = S.outbox.slice(), remaining = [], unsure = [];
+const entries = (n) => `${n} entr${n > 1 ? 'ies' : 'y'}`;
+const saveOutbox = () => store.set('outbox', S.outbox);
+/* While PIN.busy, S.pin is one nobody has checked yet (or one being replaced):
+   anything sent under it could be refused and use up a wrong try. */
+const canSend = () => !!S.pin && !PIN.busy && !isOffline();
+let flushing = null;
+/* Resolves true only when every waiting entry is confirmed in the sheet. */
+function flushOutbox() {
+  if (flushing) return flushing;
+  if (!S.outbox.length || !canSend()) return Promise.resolve(!S.outbox.length);
+  return (flushing = sendOutbox().finally(() => { flushing = null; }));
+}
+async function sendOutbox() {
+  const unsure = [];
   let synced = 0;
-  for (const item of batch) {
-    if (isOffline()) { remaining.push(item); continue; }  // went offline mid-flush: nothing sent
-    try { await api(item.action, item.params); synced++; }
+  const done = (item) => { S.outbox = S.outbox.filter((i) => i !== item); saveOutbox(); };
+  // checked before every entry: once Kosh locks or goes offline, the rest stay in the outbox
+  while (S.outbox.length && canSend()) {
+    const item = S.outbox[0];
+    // Kosh was closed while this one was being sent: it may be in the sheet, so it is not sent again
+    if (item.sent) { unsure.push(item.label); done(item); continue; }
+    item.sent = true; saveOutbox();
+    try { await api(item.action, item.params); synced++; done(item); }
     catch (e) {
+      // refused for the PIN, which the script checks before touching the sheet: certainly not written
+      if (e.code) { delete item.sent; saveOutbox(); break; }
       // sent, but no clean success: it may have applied, so it is never re-sent
       unsure.push(item.label + (e.lost ? '' : ' (' + e.message + ')'));
+      done(item);
+      // no usable reply: make sure the sheet still answers before risking the next one
+      if (e.lost && !(canSend() && await refresh(true))) break;
     }
   }
-  // keep anything queued while this flush was running
-  S.outbox = remaining.concat(S.outbox.filter((i) => !batch.includes(i)));
-  store.set('outbox', S.outbox); S.syncing = false;
-  const done = synced ? `Synced ${synced} entr${synced > 1 ? 'ies' : 'y'}` : '';
-  if (unsure.length) toast((done ? done + '. ' : '') + 'Couldn’t confirm: ' + unsure.join(', ') + ' — check the sheet before re-entering', true);
-  else if (done) toast(done + ' ✓');
-  refresh(true);
+  const ok = synced ? `Synced ${entries(synced)}` : '';
+  const left = S.outbox.length ? `. ${entries(S.outbox.length)} still waiting` : '';
+  if (unsure.length) toast((ok ? ok + '. ' : '') + 'Couldn’t confirm: ' + unsure.join(', ') + ' — check the sheet before re-entering' + left, true);
+  else if (ok) toast(ok + (left || ' ✓'));
+  if (canSend()) refresh(true);
   renderIfCurrent();
+  return !unsure.length && !S.outbox.length;
 }
-addEventListener('online', flushOutbox);
+/* Send what is waiting, but only once the sheet has answered: a phone can say it is
+   online with no working signal, and an entry sent into that can't be sent again. */
+const catchUp = () => refresh(true).then((ok) => ok && flushOutbox());
+addEventListener('online', () => { if (S.outbox.length && canSend()) catchUp(); });
 
 /* ─── data loading ─────────────────────────────────────────────────────── */
 const fyKey = () => S.cfg.fyId + (S.cfg.fyTab ? '#' + S.cfg.fyTab : '');
@@ -247,7 +268,7 @@ const M = {
   rowSpent: (r) => r.cells.reduce((a, c) => a + (c.v || 0), 0),
 };
 
-const BUILD = '2026-12-27.2';
+const BUILD = '2026-12-27.3';
 
 /* ─── UI primitives: toast + bottom sheet ──────────────────────────────── */
 let toastT;
@@ -294,7 +315,8 @@ const routes = {};
 function route() {
   const hash = location.hash || '#/';
   const [path, arg] = hash.replace(/^#\//, '').split('/');
-  const name = !S.pin ? 'lock' : (path || 'home');
+  // a PIN still being checked opens nothing: a late reply can call this in the middle
+  const name = !S.pin || (PIN.busy && PIN.mode === 'enter') ? 'lock' : (path || 'home');
   const view = routes[name] || routes.home;
   if (name !== 'lock' && name !== 'changepin' && PIN.mode.startsWith('change')) PIN.mode = 'enter';
   document.body.classList.toggle('locked', name === 'lock' || name === 'changepin');
@@ -457,7 +479,7 @@ async function pinComplete() {
     try {
       await api('setPin', { newPin: pin });
       await rememberPin(pin);
-      if (changing) { S.pin = pin; keepPin(); Object.assign(PIN, { mode: 'enter', first: '', digits: '', busy: false }); toast('PIN changed ✓'); location.hash = '#/settings'; return; }
+      if (changing) { S.pin = pin; keepPin(); Object.assign(PIN, { mode: 'enter', first: '', digits: '', busy: false }); toast('PIN changed ✓'); location.hash = '#/settings'; catchUp(); return; }
       return unlocked(pin, 'PIN set ✓');
     } catch (e) {
       PIN.mode = changing ? 'change' : 'create';
@@ -500,12 +522,12 @@ function unlocked(pin, msg) {
 /* Load the sheet once the PIN is in. */
 let dataStarted = false;
 function startData() {
-  if (dataStarted) return refresh(true);
+  if (dataStarted) return catchUp();
   dataStarted = true;
   S.model = cachedModel();
   route();
   (S.fys.length && S.cfg.fyId ? Promise.resolve() : loadFYs())
-    .then(() => { refresh(!!S.model); flushOutbox(); });
+    .then(() => refresh(!!S.model)).then((ok) => ok && flushOutbox());
   if (!S.scriptVersion) api('ping').then((d) => { S.scriptVersion = d.version; }).catch(() => {});
 }
 
@@ -543,7 +565,7 @@ routes.home = () => {
 
   ${S.outbox.length ? `<div class="card tight" style="border-color:var(--amber)"><div class="row">
       <div class="dot" style="background:var(--amber-soft);color:var(--amber)">↻</div>
-      <div class="grow"><div class="t">${S.outbox.length} entr${S.outbox.length > 1 ? 'ies' : 'y'} waiting to sync</div>
+      <div class="grow"><div class="t">${entries(S.outbox.length)} waiting to sync</div>
       <div class="s">Will send automatically when online</div></div>
       <button class="pill" data-act="sync">Retry</button></div></div>` : ''}
 
@@ -1027,6 +1049,40 @@ function confirmSheet({ title, body, danger = 'Remove', onYes }) {
   });
 }
 
+/* Entries still waiting exist only on this phone, and signing out erases them:
+   say how many, and offer to send them first. */
+function signOutSheet() {
+  const n = S.outbox.length;
+  if (!n) return confirmSheet({
+    title: 'Sign out of this device?',
+    body: 'Clears the saved figures and settings on this phone. Your Google Sheet and your PIN are untouched.',
+    danger: 'Sign out',
+    onYes: signOut,
+  });
+  const it = n > 1 ? 'them' : 'it', off = isOffline();
+  openSheet(`
+    <h2>${entries(n)} not in your sheet yet</h2>
+    <div class="sub">You added ${it} while offline, and ${n > 1 ? 'they are' : 'it is'} saved only on this phone. If you sign out now, you lose ${it}.${
+      off ? ` You’re offline, so ${n > 1 ? 'they' : 'it'} can’t be sent right now.` : ''}</div>
+    ${off ? '' : '<button class="btn" id="so-send">Send, then sign out</button><div class="gap"></div>'}
+    <button class="btn danger" id="so-lose">Sign out and lose ${it}</button>
+    <div class="gap"></div>
+    <button class="btn ghost" id="so-no">${off ? 'Stay signed in' : 'Cancel'}</button>
+  `, (sh) => {
+    const send = $('#so-send', sh);
+    if (send) send.onclick = async () => {
+      if (isOffline()) return toast('You’re offline. Try again once you’re connected.', true);
+      send.disabled = true; send.textContent = 'Sending…';
+      const allIn = await flushOutbox();
+      if (!sheetOpen || !send.isConnected) return;   // closed, or Kosh locked: no longer signing out
+      closeSheet();
+      if (allIn) signOut();                          // else stay signed in, so the warning is read
+    };
+    $('#so-lose', sh).onclick = () => { closeSheet(); signOut(); };
+    $('#so-no', sh).onclick = () => closeSheet();
+  });
+}
+
 function switchFY(id, label, tab) {
   S.cfg.fyId = id; S.cfg.fyTab = tab || null; S.cfg.fyLabel = label; saveCfg();
   S.model = cachedModel(); S.logs = [];
@@ -1204,12 +1260,7 @@ function bindView(name, arg) {
       case 'hardrefresh': toast('Refreshing…'); return refresh();
       case 'refys': return loadFYs().then(() => { renderIfCurrent(); toast('FY list updated'); });
       case 'lock': return lockApp();
-      case 'reset': return confirmSheet({
-        title: 'Sign out of this device?',
-        body: 'Clears the saved figures and settings on this phone. Your Google Sheet and your PIN are untouched.',
-        danger: 'Sign out',
-        onYes: signOut,
-      });
+      case 'reset': return signOutSheet();
     }
   };
 

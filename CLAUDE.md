@@ -104,6 +104,23 @@ writes made while `navigator.onLine` was false — they never left the phone.
 Anything sent but not cleanly confirmed is reported ("Couldn't confirm …") and
 the sheet re-read; it is never queued or re-sent, including during a flush.
 
+**The other half: an entry that never left the phone must never be dropped.** Until
+build 2026-12-27.2 a lock in the middle of a flush threw the unsent rest away as
+"Couldn't confirm … (Locked)". `sendOutbox()` now works through the stored outbox one
+entry at a time, and each line of it is there for a reason:
+- `canSend()` is checked before every entry, so a lock or a lost signal leaves the rest
+  in the outbox; `catchUp()` sends them after the next unlock. It also refuses while
+  `PIN.busy`: `S.pin` is then an unchecked PIN, and each send would use up a wrong try.
+- `item.sent` is saved **before** the entry goes out. If Kosh is closed mid-send, the next
+  flush reports that entry instead of sending it again (it used to be counted twice).
+- A reply with `e.code` is a refused PIN. `checkAccess()` runs before anything touches the
+  sheet, so that entry was certainly not written: the only sent entry that may be kept.
+- After a lost reply the sheet must answer a read before the next entry goes out, and
+  automatic flushes start with a read (`catchUp()`): `navigator.onLine` can be true with no
+  working signal, and every entry sent into that is lost.
+- Signing out erases the outbox, so `signOutSheet()` says how many are waiting and offers
+  to send them first. It signs out only if every one was confirmed and the panel is still open.
+
 Same trap from the shell — `-X POST` forces the method across the redirect and
 returns a misleading 405:
 
