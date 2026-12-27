@@ -143,56 +143,66 @@ function queueWrite(action, params, label) {
 }
 const entries = (n) => `${n} entr${n > 1 ? 'ies' : 'y'}`;
 const saveOutbox = () => store.set('outbox', S.outbox);
+/* `sent` marks an entry that has gone out without a clean answer. It stays in the
+   outbox, never to be sent again, until the owner has been told to check it. */
+const waiting = () => S.outbox.filter((i) => !i.sent);
 /* While PIN.busy, S.pin is one nobody has checked yet (or one being replaced):
    anything sent under it could be refused and use up a wrong try. */
 const canSend = () => !!S.pin && !PIN.busy && !isOffline();
 let flushing = null;
-/* Resolves true only when every waiting entry is confirmed in the sheet. */
+/* Resolves true only when every entry is confirmed in the sheet. */
 function flushOutbox() {
   if (flushing) return flushing;
   if (!S.outbox.length || !canSend()) return Promise.resolve(!S.outbox.length);
   return (flushing = sendOutbox().finally(() => { flushing = null; }));
 }
 async function sendOutbox() {
-  const unsure = [];
-  let synced = 0;
-  const done = (item) => { S.outbox = S.outbox.filter((i) => i !== item); saveOutbox(); };
+  let synced = 0, item;
+  const drop = (gone) => { S.outbox = S.outbox.filter((i) => !gone.includes(i)); saveOutbox(); };
   // checked before every entry: once Kosh locks or goes offline, the rest stay in the outbox
-  while (S.outbox.length && canSend()) {
-    const item = S.outbox[0];
-    // Kosh was closed while this one was being sent: it may be in the sheet, so it is not sent again
-    if (item.sent) { unsure.push(item.label); done(item); continue; }
-    item.sent = true; saveOutbox();
-    try { await api(item.action, item.params); synced++; done(item); }
+  while ((item = waiting()[0]) && canSend()) {
+    item.sent = true; saveOutbox();      // saved first: if Kosh is closed now, it isn't sent twice
+    try { await api(item.action, item.params); synced++; drop([item]); }
     catch (e) {
       // refused for the PIN, which the script checks before touching the sheet: certainly not written
       if (e.code) { delete item.sent; saveOutbox(); break; }
       // sent, but no clean success: it may have applied, so it is never re-sent
-      unsure.push(item.label + (e.lost ? '' : ' (' + e.message + ')'));
-      done(item);
+      if (!e.lost) { item.why = e.message; saveOutbox(); }
       // no usable reply: make sure the sheet still answers before risking the next one
-      if (e.lost && !(canSend() && await refresh(true))) break;
+      else if (!(canSend() && await refresh(true))) break;
     }
   }
+  // warn only when it can be read; until then these stay marked and the next flush warns
+  const seen = S.pin && !PIN.busy && document.visibilityState === 'visible';
+  const unsure = seen ? S.outbox.filter((i) => i.sent) : [];
   const ok = synced ? `Synced ${entries(synced)}` : '';
-  const left = S.outbox.length ? `. ${entries(S.outbox.length)} still waiting` : '';
-  if (unsure.length) toast((ok ? ok + '. ' : '') + 'Couldn’t confirm: ' + unsure.join(', ') + ' — check the sheet before re-entering' + left, true);
-  else if (ok) toast(ok + (left || ' ✓'));
+  const left = waiting().length ? `. ${entries(waiting().length)} still waiting` : '';
+  if (unsure.length) {
+    toast((ok ? ok + '. ' : '') + 'Couldn’t confirm: ' + unsure.map((i) => i.label + (i.why ? ` (${i.why})` : '')).join(', ') +
+      ' — check the sheet before re-entering' + left, true);
+    drop(unsure);
+  } else if (ok) toast(ok + (left || ' ✓'));
   if (canSend()) refresh(true);
   renderIfCurrent();
   return !unsure.length && !S.outbox.length;
 }
 /* Send what is waiting, but only once the sheet has answered: a phone can say it is
    online with no working signal, and an entry sent into that can't be sent again. */
-const catchUp = () => refresh(true).then((ok) => ok && flushOutbox());
-addEventListener('online', () => { if (S.outbox.length && canSend()) catchUp(); });
+async function catchUp(asked = false) {
+  if (flushing) return flushing;
+  if (await refresh(true)) return flushOutbox();
+  if (asked && S.pin) toast('Can’t reach your sheet right now. Nothing was sent.', true);
+  return false;
+}
+const resume = () => { if (S.outbox.length && canSend()) catchUp(); };
+addEventListener('online', resume);
 
 /* ─── data loading ─────────────────────────────────────────────────────── */
 const fyKey = () => S.cfg.fyId + (S.cfg.fyTab ? '#' + S.cfg.fyTab : '');
 function cachedModel() { return store.get('model.' + fyKey()); }
 
 async function refresh(silent = false) {
-  if (!S.pin || !S.cfg.fyId) return false;
+  if (!S.pin || pinUnchecked() || !S.cfg.fyId) return false;
   if (!silent) { S.loading = true; renderIfCurrent(); }
   let ok = false;
   try {
@@ -315,10 +325,9 @@ const routes = {};
 function route() {
   const hash = location.hash || '#/';
   const [path, arg] = hash.replace(/^#\//, '').split('/');
-  // a PIN still being checked opens nothing: a late reply can call this in the middle
-  const name = !S.pin || (PIN.busy && PIN.mode === 'enter') ? 'lock' : (path || 'home');
+  const name = !S.pin || pinUnchecked() ? 'lock' : (path || 'home');
   const view = routes[name] || routes.home;
-  if (name !== 'lock' && name !== 'changepin' && PIN.mode.startsWith('change')) PIN.mode = 'enter';
+  if (name !== 'lock' && name !== 'changepin' && PIN.mode.startsWith('change') && !PIN.busy) PIN.mode = 'enter';
   document.body.classList.toggle('locked', name === 'lock' || name === 'changepin');
   const tab = { home: 'home', months: 'months', large: 'large', year: 'year' }[name];
   $('#tabbar').hidden = name === 'lock' || name === 'changepin';
@@ -353,6 +362,9 @@ function manageBtn(section, label = 'Manage categories') {
    salted hash of the last PIN that worked lets the app open offline. */
 const RELOCK_MS = 60 * 1000;
 const PIN = { mode: 'enter', first: '', digits: '', busy: false, msg: '', err: false };
+/* S.pin holds what was just typed while the script checks it. Until then it must
+   not open a screen, be remembered, or be used to read the sheet. */
+const pinUnchecked = () => PIN.busy && PIN.mode === 'enter';
 
 function pinMessage(e) {
   if (e.code === 'WRONG') return `Wrong PIN · ${e.left} ${e.left === 1 ? 'try' : 'tries'} left before a 15-minute wait`;
@@ -387,7 +399,7 @@ function signOut() {
   location.reload();
 }
 function keepPin() {              // remembered for RELOCK_MS only (update reloads)
-  try { if (S.pin && !S.signedOut) sessionStorage.setItem('kh.pin', JSON.stringify({ pin: S.pin, at: Date.now() })); } catch {}
+  try { if (S.pin && !pinUnchecked() && !S.signedOut) sessionStorage.setItem('kh.pin', JSON.stringify({ pin: S.pin, at: Date.now() })); } catch {}
 }
 function restorePin() {
   try {
@@ -548,6 +560,7 @@ let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); keepPin(); }
   else if (S.pin && hiddenAt && Date.now() - hiddenAt > RELOCK_MS) lockApp();
+  else resume();
 });
 setInterval(() => { if (document.visibilityState === 'visible') keepPin(); }, 15000);
 
@@ -563,9 +576,9 @@ routes.home = () => {
     <a class="iconbtn" href="#/settings" title="Settings">⚙</a>
   </div>
 
-  ${S.outbox.length ? `<div class="card tight" style="border-color:var(--amber)"><div class="row">
+  ${waiting().length ? `<div class="card tight" style="border-color:var(--amber)"><div class="row">
       <div class="dot" style="background:var(--amber-soft);color:var(--amber)">↻</div>
-      <div class="grow"><div class="t">${entries(S.outbox.length)} waiting to sync</div>
+      <div class="grow"><div class="t">${entries(waiting().length)} waiting to sync</div>
       <div class="s">Will send automatically when online</div></div>
       <button class="pill" data-act="sync">Retry</button></div></div>` : ''}
 
@@ -1071,9 +1084,10 @@ function signOutSheet() {
   `, (sh) => {
     const send = $('#so-send', sh);
     if (send) send.onclick = async () => {
-      if (isOffline()) return toast('You’re offline. Try again once you’re connected.', true);
+      // sent while this panel was open: ask the usual question instead
+      if (!S.outbox.length) { closeSheet(); return signOutSheet(); }
       send.disabled = true; send.textContent = 'Sending…';
-      const allIn = await flushOutbox();
+      const allIn = await catchUp(true);
       if (!sheetOpen || !send.isConnected) return;   // closed, or Kosh locked: no longer signing out
       closeSheet();
       if (allIn) signOut();                          // else stay signed in, so the warning is read
@@ -1256,7 +1270,7 @@ function bindView(name, arg) {
         });
       }
 
-      case 'sync': return flushOutbox();
+      case 'sync': toast('Sending…'); return catchUp(true);
       case 'hardrefresh': toast('Refreshing…'); return refresh();
       case 'refys': return loadFYs().then(() => { renderIfCurrent(); toast('FY list updated'); });
       case 'lock': return lockApp();

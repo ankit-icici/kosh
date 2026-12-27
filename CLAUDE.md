@@ -104,20 +104,26 @@ writes made while `navigator.onLine` was false — they never left the phone.
 Anything sent but not cleanly confirmed is reported ("Couldn't confirm …") and
 the sheet re-read; it is never queued or re-sent, including during a flush.
 
-**The other half: an entry that never left the phone must never be dropped.** Until
-build 2026-12-27.2 a lock in the middle of a flush threw the unsent rest away as
-"Couldn't confirm … (Locked)". `sendOutbox()` now works through the stored outbox one
+**The other half: an entry that never left the phone must never be dropped.** Up to
+and including build 2026-12-27.2 a lock in the middle of a flush threw the unsent rest away as
+"Couldn't confirm … (Locked)". `sendOutbox()` now works through the outbox one
 entry at a time, and each line of it is there for a reason:
 - `canSend()` is checked before every entry, so a lock or a lost signal leaves the rest
   in the outbox; `catchUp()` sends them after the next unlock. It also refuses while
   `PIN.busy`: `S.pin` is then an unchecked PIN, and each send would use up a wrong try.
-- `item.sent` is saved **before** the entry goes out. If Kosh is closed mid-send, the next
-  flush reports that entry instead of sending it again (it used to be counted twice).
+- `item.sent` is saved **before** the entry goes out, and stays until the entry is
+  confirmed or the owner has been shown the warning (unlocked, page visible). If Kosh is
+  closed at any point, the next flush warns instead of sending it again (it used to be
+  counted twice). `waiting()` is what has never left the phone.
 - A reply with `e.code` is a refused PIN. `checkAccess()` runs before anything touches the
   sheet, so that entry was certainly not written: the only sent entry that may be kept.
 - After a lost reply the sheet must answer a read before the next entry goes out, and
-  automatic flushes start with a read (`catchUp()`): `navigator.onLine` can be true with no
+  every flush starts with a read (`catchUp()`): `navigator.onLine` can be true with no
   working signal, and every entry sent into that is lost.
+- `pinUnchecked()`: a PIN being checked sits in `S.pin` but must not open a screen, be
+  remembered by `keepPin()` or read the sheet. All three used to happen.
+- Known gap: each open Kosh window has its own copy of the outbox in memory, so two
+  windows open at once can both send it (reproduced 2026-12-27, not fixed).
 - Signing out erases the outbox, so `signOutSheet()` says how many are waiting and offers
   to send them first. It signs out only if every one was confirmed and the panel is still open.
 
