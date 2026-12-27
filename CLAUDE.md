@@ -169,16 +169,15 @@ other apps' offline copies. `activate` now touches only `kosh-v*` and the old
 `kharcha-v*` (fixed 2026-12-27). Keep it that way.
 
 **The same goes for saved data: never call `localStorage.clear()` or
-`sessionStorage.clear()`.** Both are shared by every app on the address. Until build
-2026-12-27.1 "Sign out of this device" cleared them, erasing the other apps' data too,
+`sessionStorage.clear()`.** Both are shared by every app on the address. Up to and including build
+2026-12-27.1, "Sign out of this device" cleared them, erasing the other apps' data too,
 and for Kids Attendance with sharing off the phone holds the only copy. `signOut()` now
 removes only keys starting with `kh.`, the prefix of every key Kosh has ever used
 (`cfg`, `fys`, `logs`, `outbox`, `model.*`, `pinv`; in `sessionStorage` `pin` and the
-old `reloaded`). Any new key must start with `kh.` too. Its first two lines
-matter as much, and each was tested by taking it out: without `S.pin = null` the reload
-hides the page, `keepPin()` saves the PIN again and Kosh reopens unlocked (so the old
-sign-out never really signed out); without the `store.set` line, a reply that lands
-during a slow reload puts the figures back on the phone.
+old `reloaded`). Any new key must start with `kh.` too. Keep
+`S.signedOut` too: the page lives on until the reload lands, and without it `keepPin()`
+saves the PIN again as the page hides (the old sign-out reopened unlocked) and a late
+reply puts the figures back on the phone.
 
 ### 9. Never commit the token. The app uses a 4-digit PIN instead.
 

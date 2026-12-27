@@ -31,7 +31,7 @@ const fyLabelNow = (d = new Date()) => 'FY' + String((d.getFullYear() + (d.getMo
 /* ─── state ────────────────────────────────────────────────────────────── */
 const store = {
   get(k, fb = null) { try { const v = localStorage.getItem('kh.' + k); return v ? JSON.parse(v) : fb; } catch { return fb; } },
-  set(k, v) { try { localStorage.setItem('kh.' + k, JSON.stringify(v)); } catch {} },
+  set(k, v) { if (S.signedOut) return; try { localStorage.setItem('kh.' + k, JSON.stringify(v)); } catch {} },
   del(k) { try { localStorage.removeItem('kh.' + k); } catch {} },
 };
 
@@ -45,6 +45,7 @@ const S = {
   syncing: false,
   inflight: 0,          // requests on the wire; an update never reloads under one
   scriptVersion: null,
+  signedOut: false,     // set by signOut(): from then on nothing more is saved
 };
 
 function saveCfg() { store.set('cfg', S.cfg); }
@@ -86,7 +87,6 @@ const lostError = () => {
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function api(action, params = {}, { timeout = 30000 } = {}) {
-  if (!S.pin && action !== 'setPin') throw new Error('Locked');
   const isRead = READ_ACTIONS.has(action);
   const attempts = isRead ? 3 : 1;
   S.inflight++;
@@ -95,6 +95,8 @@ async function api(action, params = {}, { timeout = 30000 } = {}) {
 }
 async function send(action, params, timeout, isRead, attempts) {
   for (let i = 0; i < attempts; i++) {
+    // checked before every try: a retry after locking would go out with no PIN and count as a wrong one
+    if (!S.pin && action !== 'setPin') throw new Error('Locked');
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), timeout);
     let j;
@@ -349,8 +351,10 @@ function lockApp(msg = '') {
 /* Sign out of this device. Every app at ankit-icici.github.io shares one storage,
    so remove only Kosh's own keys (all start with "kh.") — never clear() it. */
 function signOut() {
-  S.pin = null;                   // or the reload hides the page and keepPin() saves the PIN again
-  store.set = () => {};           // a reply still on the wire must not put figures back
+  // The page lives on until the reload lands (seconds on a weak signal). Until then,
+  // keepPin() or a late reply must not save the PIN or the figures again.
+  S.signedOut = true;
+  S.pin = null;
   for (const name of ['localStorage', 'sessionStorage']) {
     try {
       const box = window[name];
@@ -361,7 +365,7 @@ function signOut() {
   location.reload();
 }
 function keepPin() {              // remembered for RELOCK_MS only (update reloads)
-  try { if (S.pin) sessionStorage.setItem('kh.pin', JSON.stringify({ pin: S.pin, at: Date.now() })); } catch {}
+  try { if (S.pin && !S.signedOut) sessionStorage.setItem('kh.pin', JSON.stringify({ pin: S.pin, at: Date.now() })); } catch {}
 }
 function restorePin() {
   try {
