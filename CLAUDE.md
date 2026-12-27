@@ -175,9 +175,9 @@ and for Kids Attendance with sharing off the phone holds the only copy. `signOut
 removes only keys starting with `kh.`, the prefix of every key Kosh has ever used
 (`cfg`, `fys`, `logs`, `outbox`, `model.*`, `pinv`; in `sessionStorage` `pin` and the
 old `reloaded`). Any new key must start with `kh.` too. Keep
-`S.signedOut` too: the page lives on until the reload lands, and without it `keepPin()`
-saves the PIN again as the page hides (the old sign-out reopened unlocked) and a late
-reply puts the figures back on the phone.
+both lines at its top: the page lives on until the reload lands. Without `S.pin = null`,
+`keepPin()` saves the PIN again as the page hides (the old sign-out reopened unlocked);
+without `S.signedOut`, a late reply puts the figures, or a just-changed PIN, back.
 
 ### 9. Never commit the token. The app uses a 4-digit PIN instead.
 
