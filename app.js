@@ -245,7 +245,7 @@ const M = {
   rowSpent: (r) => r.cells.reduce((a, c) => a + (c.v || 0), 0),
 };
 
-const BUILD = '2026-11-24.1';
+const BUILD = '2026-12-27.1';
 
 /* ─── UI primitives: toast + bottom sheet ──────────────────────────────── */
 let toastT;

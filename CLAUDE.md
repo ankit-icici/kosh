@@ -163,6 +163,11 @@ so an update can't eat a half-typed amount or a write's reply. (The old
 once-per-session `sessionStorage` guard meant a second deploy never arrived; the
 owner sat on build .4 through two releases.)
 
+**Delete only our own old caches.** Every app at `ankit-icici.github.io` shares one
+cache store. Until `kosh-v18` each update deleted every cache but its own, wiping the
+other apps' offline copies. `activate` now touches only `kosh-v*` and the old
+`kharcha-v*` (fixed 2026-12-27). Keep it that way.
+
 ### 9. Never commit the token. The app uses a 4-digit PIN instead.
 
 `Code.gs` in the repo carries the `CHANGE_ME_to_a_long_random_secret`
