@@ -104,7 +104,9 @@ writes made while `navigator.onLine` was false — they never left the phone.
 Anything sent but not cleanly confirmed is reported ("Couldn't confirm …") and
 the sheet re-read; it is never re-sent, including during a flush. `unconfirmed()` does note
 an online write in the outbox, but already marked `sent`, which nothing ever sends: it is
-only there so the warning survives a dark screen, a lock or a closed app.
+only there so the warning survives a dark screen, a lock or a closed app. Known gap: that
+note is made when the reply is found to be lost. If Kosh is closed while an online save is
+still on its way, nothing is noted and nobody is warned (reproduced 2026-12-28, not fixed).
 
 **The other half: an entry that never left the phone must never be dropped.** Up to
 and including build 2026-12-27.2 a lock in the middle of a flush threw the unsent rest away as
@@ -132,11 +134,14 @@ entry at a time, and each line of it is there for a reason:
   holder may send, or call a `sent` entry unconfirmed: without the lock, that entry may just be
   on its way from the other window. A window that had to wait reads the sheet again first, and
   gives up after 30 s (the other may be frozen); never `steal` the lock.
-- An entry whose `sent` mark can't be saved is not sent. New items carry `sent: false`, so marking
-  one makes the text shorter and works even when the storage shared by all the apps is full.
+- An entry whose `sent` mark can't be saved is not sent. Marking one also drops its `at`, so the
+  text gets shorter and this works even when the storage shared by all the apps is full.
+- Item ids are text (`time-random`). As one number, two items made in the same millisecond (an
+  amount and its note) shared an id about once in 4,000, and confirming one dropped the other.
 - `canWarn()`: a "Couldn't confirm" shown with the screen off or on the lock screen is shown to
   nobody, so it stays in the outbox until it can be read. `toast(…, keep = true)` then gives it its
-  full time; later messages wait. Use both for any new warning about money.
+  full time; later messages wait. A second warning waits in the outbox, never in memory: it
+  leaves only when it is really shown. Use both for any new warning about money.
 - Signing out erases the outbox, so `signOutSheet()` says how many are waiting and offers
   to send them first. It signs out only if every one was confirmed and the panel is still open.
 

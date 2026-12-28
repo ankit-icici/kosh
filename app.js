@@ -146,7 +146,8 @@ function editOutbox(change) {
   store.set('outbox', next);
   return JSON.stringify(S.outbox) === JSON.stringify(next);
 }
-const newItem = (item) => ({ id: Date.now() + Math.random(), sent: false, at: new Date().toISOString(), ...item });
+// the id is text: as one number, two items made in the same millisecond could get the same id
+const newItem = (item) => ({ id: `${Date.now()}-${Math.random()}`, at: new Date().toISOString(), ...item });
 const addItems = (items) => editOutbox((list) => [...list, ...items]);
 const patchItem = (id, patch) => editOutbox((list) => list.map((i) => (i.id === id ? { ...i, ...patch } : i)));
 const dropItems = (ids) => editOutbox((list) => list.filter((i) => !ids.includes(i.id)));
@@ -188,10 +189,11 @@ function flushOutbox() {
 }
 const stillWaiting = () => (waiting().length ? `. ${entries(waiting().length)} still waiting` : '');
 /* Names the entries to check, then forgets them. Only when the warning can be read:
-   until then they stay marked, and the next chance warns. Call it through alone(). */
-function tellUnsure(lead = '') {
+   until then they stay marked, and the next chance warns; so does one that comes while
+   another is on screen (toast() asks again), unless `now`. Call it through alone(). */
+function tellUnsure(lead = '', now = false) {
   const unsure = S.outbox.filter((i) => i.sent);
-  if (!unsure.length || !canWarn()) return false;
+  if (!unsure.length || !canWarn() || (keeping && !now)) return false;
   dropItems(unsure.map((i) => i.id));
   toast(lead + 'Couldn’t confirm: ' + unsure.map((i) => i.label + (i.why ? ` (${i.why})` : '')).join(', ') +
     ' — check the sheet before re-entering' + stillWaiting(), true, true);
@@ -199,7 +201,7 @@ function tellUnsure(lead = '') {
 }
 /* The same outside a flush (during one, a marked entry may just be on its way).
    Needs no signal: an entry that may be in the sheet must not look unsent. */
-const warnUnsure = async () => !flushing && S.outbox.some((i) => i.sent) && alone(() => tellUnsure(), false);
+const warnUnsure = async (now) => !flushing && S.outbox.some((i) => i.sent) && alone(() => tellUnsure('', now), false);
 async function sendOutbox(waited) {
   // after waiting for another window, the sheet has to answer again before anything goes out
   if (waited && S.outbox.length && !(await refresh(true))) return 'unread';
@@ -207,12 +209,13 @@ async function sendOutbox(waited) {
   // checked before every entry: once Kosh locks or goes offline, the rest stay in the outbox
   while ((item = waiting()[0]) && canSend()) {
     const { id } = item;
-    // saved first: if Kosh is closed now, it isn't sent twice. Not saved, not sent.
-    if (!patchItem(id, { sent: true })) break;
+    // saved first: if Kosh is closed now, it isn't sent twice. Not saved, not sent
+    // (dropping `at` makes the text shorter, so this works even when the storage is full)
+    if (!patchItem(id, { sent: true, at: undefined })) break;
     try { await api(item.action, item.params); synced++; dropItems([id]); }
     catch (e) {
       // refused for the PIN, which the script checks before touching the sheet: certainly not written
-      if (e.code) { patchItem(id, { sent: false }); break; }
+      if (e.code) { patchItem(id, { sent: undefined }); break; }
       // sent, but no clean success: it may have applied, so it is never re-sent
       if (!e.lost) patchItem(id, { why: e.message });
       // no usable reply: make sure the sheet still answers before risking the next one
@@ -228,8 +231,8 @@ async function sendOutbox(waited) {
 }
 /* Send what is waiting, but only once the sheet has answered: a phone can say it is
    online with no working signal, and an entry sent into that can't be sent again. */
-async function catchUp(asked = false) {
-  const res = flushing ? await flushing : await refresh(true) ? await flushOutbox() : 'unread';
+async function catchUp(asked = false, silent = true) {
+  const res = flushing ? await flushing : await refresh(silent) ? await flushOutbox() : 'unread';
   if (typeof res === 'boolean') return res;
   if (!(await warnUnsure()) && asked && S.pin) toast(res === 'busy'
     ? 'Another open Kosh window is still sending. Nothing was sent from this one.'
@@ -239,7 +242,8 @@ async function catchUp(asked = false) {
 const resume = () => { if (S.outbox.length && S.pin && !PIN.busy) catchUp(); };
 // another window sent or added entries: Home's "waiting to sync" card must not go on showing the old number
 addEventListener('storage', (e) => {
-  if (e.key === 'kh.outbox' && S.pin && /^(#\/?)?$/.test(location.hash)) renderIfCurrent();
+  const count = (v) => JSON.parse(v || '[]').filter((i) => !i.sent).length;
+  if (e.key === 'kh.outbox' && count(e.oldValue) !== count(e.newValue) && S.pin && /^(#\/?)?$/.test(location.hash)) renderIfCurrent();
 });
 addEventListener('online', resume);
 
@@ -328,22 +332,26 @@ const BUILD = '2026-12-28.1';
 
 /* ─── UI primitives: toast + bottom sheet ──────────────────────────────── */
 /* `keep` is for the "Couldn't confirm" warnings, which are shown only once: they stay up
-   for their full time, and whatever comes meanwhile follows. Of the ordinary messages only
-   the latest still matters by then. */
-let toastT, keeping = false, toastNext = [];
+   for their full time. Then comes the next warning waiting in the outbox (it stays there
+   until it is really shown), then the latest ordinary message, if it still matters. */
+let toastT, keeping = false, toastNext = null;
 function toast(msg, err = false, keep = false) {
   if (keeping) {
-    toastNext = [...toastNext.filter((t) => keep || t[2]), [msg, err, keep]];
+    // "Saving…" and the like are out of date by the time their turn comes
+    if (keep || !(toastNext?.[2] || msg.endsWith('…'))) toastNext = [msg, err, keep];
     return;
   }
+  if (!keep) toastNext = null;
   const el = $('#toast');
   el.textContent = msg; el.hidden = false;
   el.className = err ? 'err show' : 'show';
   keeping = keep;
   clearTimeout(toastT);
-  toastT = setTimeout(() => {
+  const mine = toastT = setTimeout(async () => {
     keeping = false;
-    if (toastNext.length) return toast(...toastNext.shift());
+    if (keep && await warnUnsure()) return;
+    if (mine !== toastT) return;               // something newer is up already
+    if (toastNext) { const next = toastNext; toastNext = null; return toast(...next); }
     el.className = ''; toastT = setTimeout(() => (el.hidden = true), 350);
   }, err ? 3800 : 2000);
 }
@@ -597,7 +605,7 @@ function startData() {
   S.model = cachedModel();
   route();
   (S.fys.length && S.cfg.fyId ? Promise.resolve() : loadFYs())
-    .then(() => refresh(!!S.model)).then((ok) => (ok ? flushOutbox() : warnUnsure()));
+    .then(() => catchUp(false, !!S.model));
   if (!S.scriptVersion) api('ping').then((d) => { S.scriptVersion = d.version; }).catch(() => {});
 }
 
@@ -1123,7 +1131,7 @@ function confirmSheet({ title, body, danger = 'Remove', onYes }) {
 /* Entries still waiting exist only on this phone, and signing out erases them:
    say how many, and offer to send them first. */
 async function signOutSheet() {
-  await warnUnsure();
+  await warnUnsure(true);      // now: signing out erases it
   const n = S.outbox.length;
   if (!n) return confirmSheet({
     title: 'Sign out of this device?',
@@ -1191,8 +1199,8 @@ async function unconfirmed(what, tail = '') {
   toast('Checking the sheet…');
   const reread = await refresh(true);
   if (noted) {
-    // can't be read now, or tellUnsure() has already said it
-    if (!canWarn() || !S.outbox.some((i) => i.id === note.id)) return;
+    // can't be read now (tellUnsure() will say it), or already said
+    if (!canWarn() || keeping || !S.outbox.some((i) => i.id === note.id)) return;
     dropItems([note.id]);
   }
   toast((reread
@@ -1234,7 +1242,7 @@ async function submitWrite(action, params, label, optimistic, follow = []) {
   }
   const added = (res?.filled?.length ? ` · added ${res.filled.join(', ')} totals to your sheet` : '') +
                 (res?.removed?.length ? ` · removed ${res.removed.join(', ')} formulas (no entries)` : '');
-  if (failed.length && !canWarn()) addItems(failed.map((l) => newItem({ label: `the ${l}`, sent: true })));
+  if (failed.length && (!canWarn() || keeping)) addItems(failed.map((l) => newItem({ label: `the ${l}`, sent: true })));
   else toast(failed.length
     ? `Saved “${label}”, but couldn’t confirm the ${failed.join(', ')} — open the cell and check it`
     : 'Saved ✓' + added, failed.length > 0, failed.length > 0);
@@ -1376,7 +1384,7 @@ if ('serviceWorker' in navigator) {
   let reloading = false;
   const reloadWhenIdle = () => {
     if (reloading) return;
-    if (sheetOpen || S.inflight || keeping) return setTimeout(reloadWhenIdle, 1500);
+    if (sheetOpen || S.inflight || keeping || toastNext) return setTimeout(reloadWhenIdle, 1500);
     reloading = true; location.reload();
   };
   navigator.serviceWorker.addEventListener('controllerchange', () => {
