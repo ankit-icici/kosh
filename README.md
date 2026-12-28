@@ -30,7 +30,7 @@ The app keeps no data of its own. `localStorage` holds only settings, a salted
 hash of the last PIN that worked (so the app opens offline) and a cached copy of the last-read sheet (for instant open and offline),
 plus a queue of entries added while offline, kept until they are sent (signing out warns about them first),
 a short note about each online save until it is confirmed (so one cut off by closing the app is named at the next open),
-and any save still to be reported as "Couldn’t confirm".
+and any save still to be reported as "Couldn’t confirm". IndexedDB holds the ids and times of queued entries already sent, so a crash can’t send them again.
 
 ## Screens
 

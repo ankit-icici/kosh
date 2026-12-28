@@ -147,6 +147,14 @@ entry at a time, and each line of it is there for a reason:
   holder may send, or call a `sent` entry unconfirmed: without the lock, that entry may just be
   on its way from the other window. A window that had to wait reads the sheet again first, and
   gives up after 30 s (the other may be frozen); never `steal` the lock.
+- **`sent` is saved twice**: in the outbox, and by `logSent()` in IndexedDB (`kh.sent`, ids and times
+  only). Browsers write localStorage to disk late, so when the whole browser crashed, an outbox from
+  before a sync came back looking unsent and was sent again (reproduced 2026-12-28 by killing Chrome
+  5 to 30 s after a sync; up to and including build 2026-12-28.1). `checkSentLog()` runs before every
+  flush: confirmed entries that came back are dropped, the others are warned about. The log is
+  awaited before an entry goes out, so `canSend()` and the entry itself are checked again after it.
+  A refused PIN must take the entry out of the log too, or it would never be sent. If IndexedDB fails or
+  hangs (3 s), entries are sent without it.
 - An entry whose `sent` mark can't be saved is not sent. Marking one also drops its `at`, so the
   text gets shorter and this works even when the storage shared by all the apps is full.
 - Item ids are text (`time-random`). As one number, two items made in the same millisecond (an
@@ -157,6 +165,20 @@ entry at a time, and each line of it is there for a reason:
   leaves only when it is really shown (or when Sign out is tapped, which would erase it). Use both for any new warning about money.
 - Signing out erases the outbox, so `signOutSheet()` says how many are waiting and offers
   to send them first. It signs out only if every one was confirmed and the panel is still open.
+
+**Known, left on purpose** (as of kosh-v23, December 28, 2026). None of these counts an entry twice:
+- If the whole browser crashes or is killed (not just Kosh closed), what localStorage saved in the last
+  half minute or so can be lost: an online save on its way is then not named at the next open, a finished one may be
+  named by mistake, and an entry added offline just before may be gone. Don't "restore" entries from the
+  log to fix this: an entry restored by mistake is a double count.
+- Two warnings within 4 s, then Sign out tapped and cancelled, then Kosh locks: the second warning is
+  lost (test scenario `qSignoutQueued`, the only one expected to fail).
+- Very old browsers without `navigator.locks`, two windows open: one may call the other's save unconfirmed
+  while it is still on its way.
+- A window that is already open names a save cut off in another one only at its next return to the
+  screen or signal, not at once.
+- A warning on screen when the screen goes off is not repeated.
+- Never tested on a real phone, in Safari or Firefox, or against the live script.
 
 Same trap from the shell — `-X POST` forces the method across the redirect and
 returns a misleading 405:
@@ -228,7 +250,8 @@ other apps' offline copies. `activate` now touches only `kosh-v*` and the old
 and for Kids Attendance with sharing off the phone holds the only copy. `signOut()` now
 removes only keys starting with `kh.`, the prefix of every key Kosh has ever used
 (`cfg`, `fys`, `logs`, `outbox`, `note.*`, `model.*`, `pinv`; in `sessionStorage` `pin` and the
-old `reloaded`). Any new key must start with `kh.` too. Keep
+old `reloaded`). Any new key must start with `kh.` too. The one
+thing it leaves is the IndexedDB `kh.sent` (rule 4): ids and times, no amounts or names. Keep
 both lines at its top: the page lives on until the reload lands. Without `S.pin = null`,
 `keepPin()` saves the PIN again as the page hides (the old sign-out reopened unlocked);
 without `S.signedOut`, a late reply puts the figures, or a just-changed PIN, back.

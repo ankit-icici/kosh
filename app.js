@@ -152,6 +152,48 @@ const addItems = (items) => editOutbox((list) => [...list, ...items]);
 const patchItem = (id, patch) => editOutbox((list) => list.map((i) => (i.id === id ? { ...i, ...patch } : i)));
 const dropItems = (ids) => editOutbox((list) => list.filter((i) => !ids.includes(i.id)));
 
+/* Which outbox entries have gone out, kept a second time where it is on the disk at once
+   (IndexedDB). The browser writes localStorage to the disk only some time later, so if the whole
+   browser crashes, an outbox from before a sync can come back, looking unsent. It was sent
+   again: counted twice. 'sent' = on its way or never confirmed, 'in' = confirmed.
+   Only ids and times, so signing out leaves it: that outbox could come back too. */
+const SENT_LOG_MS = 24 * 3600 * 1000;
+let sentDb;
+const openSentDb = () => (sentDb ||= new Promise((ok, no) => {
+  const r = indexedDB.open('kh.sent', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('ids');
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => no(r.error);
+}));
+/* If this storage fails or hangs, entries are still sent, as they were before it existed. */
+async function sentLog(act) {
+  const work = openSentDb().then((db) => new Promise((ok, no) => {
+    const tx = db.transaction('ids', 'readwrite', { durability: 'strict' });
+    act(tx.objectStore('ids'));
+    tx.oncomplete = ok;
+    tx.onabort = tx.onerror = () => no(tx.error);
+  }));
+  try { await Promise.race([work, pause(3000)]); } catch { sentDb = null; }   // opened afresh next time
+}
+const logSent = (id, state) => sentLog((ids) => { ids.put({ state, at: Date.now() }, id); });
+const unlogSent = (id) => sentLog((ids) => { ids.delete(id); });
+/* Before a flush: an entry that came back from before a crash is not sent again. Confirmed ones
+   go; the rest are marked `sent`, so tellUnsure() names them. Also forgets old log lines. */
+async function checkSentLog() {
+  const log = new Map();
+  await sentLog((ids) => {
+    ids.openCursor().onsuccess = ({ target: { result: c } }) => {
+      if (!c) return;
+      log.set(c.key, c.value.state);
+      if (Date.now() - c.value.at > SENT_LOG_MS && !S.outbox.some((i) => i.id === c.key)) c.delete();
+      c.continue();
+    };
+  });
+  if (!S.outbox.some((i) => log.get(i.id) === 'in' || (log.has(i.id) && !i.sent))) return;
+  editOutbox((list) => list.filter((i) => log.get(i.id) !== 'in')
+    .map((i) => (log.has(i.id) ? { ...i, sent: true, at: undefined } : i)));
+}
+
 /* Notes about online writes. Each is saved just before its write goes out and removed on a
    clean answer, so if Kosh is closed in between, the next open can name it. A note holds only
    what to say: nothing in it could ever be sent. Each has its own key, not a place in the
@@ -259,22 +301,29 @@ const warnUnsure = async (now) => !flushing && unsureItems().length > 0 && alone
 async function sendOutbox(waited) {
   // after waiting for another window, the sheet has to answer again before anything goes out
   if (waited && S.outbox.length && !(await refresh(true))) return 'unread';
+  await checkSentLog();
   let synced = 0, item;
   // checked before every entry: once Kosh locks or goes offline, the rest stay in the outbox
   while ((item = waiting()[0]) && canSend()) {
     const { id } = item;
-    // saved first: if Kosh is closed now, it isn't sent twice. Not saved, not sent
-    // (dropping `at` makes the text shorter, so this works even when the storage is full)
-    if (!patchItem(id, { sent: true, at: undefined })) break;
-    try { await api(item.action, item.params); synced++; dropItems([id]); }
-    catch (e) {
+    S.inflight++;                       // an update must not reload Kosh between the log and the send
+    try {
+      // saved first, in both places: if Kosh is closed or crashes now, it isn't sent twice
+      await logSent(id, 'sent');
+      // Kosh may have locked meanwhile, or another window signed out. Not saved, not sent
+      // (dropping `at` makes the text shorter, so this works even when the storage is full)
+      if (!canSend() || !waiting().some((i) => i.id === id) || !patchItem(id, { sent: true, at: undefined })) {
+        await unlogSent(id); break;
+      }
+      await api(item.action, item.params); synced++; dropItems([id]); logSent(id, 'in');
+    } catch (e) {
       // refused for the PIN, which the script checks before touching the sheet: certainly not written
-      if (e.code) { patchItem(id, { sent: undefined }); break; }
+      if (e.code) { patchItem(id, { sent: undefined }); await unlogSent(id); break; }
       // sent, but no clean success: it may have applied, so it is never re-sent
       if (!e.lost) patchItem(id, { why: e.message });
       // no usable reply: make sure the sheet still answers before risking the next one
       else if (!(canSend() && await refresh(true))) break;
-    }
+    } finally { S.inflight--; }
   }
   const ok = synced ? `Synced ${entries(synced)}` : '';
   const warned = await tellUnsure(ok && ok + '. ');
@@ -1202,7 +1251,7 @@ async function signOutSheet() {
   const it = n > 1 ? 'them' : 'it', off = isOffline();
   openSheet(`
     <h2>${entries(n)} not in your sheet yet</h2>
-    <div class="sub">You added ${it} while offline, and ${n > 1 ? 'they are' : 'it is'} saved only on this phone. If you sign out now, you lose ${it}.${
+    <div class="sub">${busy}You added ${it} while offline, and ${n > 1 ? 'they are' : 'it is'} saved only on this phone. If you sign out now, you lose ${it}.${
       off ? ` You’re offline, so ${n > 1 ? 'they' : 'it'} can’t be sent right now.` : ''}</div>
     ${off ? '' : '<button class="btn" id="so-send">Send, then sign out</button><div class="gap"></div>'}
     <button class="btn danger" id="so-lose">Sign out and lose ${it}</button>
