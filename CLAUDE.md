@@ -140,8 +140,8 @@ entry at a time, and each line of it is there for a reason:
   amount and its note) shared an id about once in 4,000, and confirming one dropped the other.
 - `canWarn()`: a "Couldn't confirm" shown with the screen off or on the lock screen is shown to
   nobody, so it stays in the outbox until it can be read. `toast(…, keep = true)` then gives it its
-  full time; later messages wait. A second warning waits in the outbox, never in memory: it
-  leaves only when it is really shown. Use both for any new warning about money.
+  full time; later messages wait. A second warning waits in the outbox, not in memory: it
+  leaves only when it is really shown (or when Sign out is tapped, which would erase it). Use both for any new warning about money.
 - Signing out erases the outbox, so `signOutSheet()` says how many are waiting and offers
   to send them first. It signs out only if every one was confirmed and the panel is still open.
 
