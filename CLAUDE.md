@@ -102,11 +102,24 @@ the script can hold its lock for 20 s and cold-start on top, so the client can
 give up *after* the cell was written. The offline outbox therefore holds only
 writes made while `navigator.onLine` was false — they never left the phone.
 Anything sent but not cleanly confirmed is reported ("Couldn't confirm …") and
-the sheet re-read; it is never re-sent, including during a flush. `unconfirmed()` does note
-an online write in the outbox, but already marked `sent`, which nothing ever sends: it is
-only there so the warning survives a dark screen, a lock or a closed app. Known gap: that
-note is made when the reply is found to be lost. If Kosh is closed while an online save is
-still on its way, nothing is noted and nobody is warned (reproduced 2026-12-28, not fixed).
+the sheet re-read; it is never re-sent, including during a flush.
+
+**Every online write is noted before it goes out** (`startNote()`), and the note goes on a clean
+answer (`endNote()`). Up to and including build 2026-12-28.1 it was only made once the reply was
+known to be lost: close Kosh mid-save and the amount could be in the sheet with nobody told. Any
+new write action must do the same: `startNote()`, then `api()`, then `endNote()` or
+`unconfirmed()` on every path (it also counts in `S.inflight`, so a forgotten one blocks updates).
+- A note is a key of its own, `kh.note.<id>`, holding only the words of the warning: nothing can
+  send it. Never move notes into `kh.outbox`. That list is read, changed and written back, so two
+  windows doing it at once can undo each other, and an undone `sent` mark is a double count.
+- While the write is on its way its window holds the browser lock `kh.note.<id>`, taken *before*
+  the note is saved. `tellUnsure()` skips a note whose lock is held, so no window calls a save
+  unconfirmed while it may still succeed; the browser frees the lock when the window closes. It
+  is a lock per save, not `kh.outbox`: a save never waits for a sync.
+- `tellUnsure()` looks, checks the locks, waits 300 ms and looks again: saved data and locks reach
+  the other window by different routes, so a finished save's note can seem to outlive its lock.
+- With an amount and its note text, the one note first names the amount, then only the text.
+- Phone storage full: the save still goes out, without a note. Refusing would be worse.
 
 **The other half: an entry that never left the phone must never be dropped.** Up to
 and including build 2026-12-27.2 a lock in the middle of a flush threw the unsent rest away as
@@ -139,8 +152,8 @@ entry at a time, and each line of it is there for a reason:
 - Item ids are text (`time-random`). As one number, two items made in the same millisecond (an
   amount and its note) shared an id about once in 4,000, and confirming one dropped the other.
 - `canWarn()`: a "Couldn't confirm" shown with the screen off or on the lock screen is shown to
-  nobody, so it stays in the outbox until it can be read. `toast(…, keep = true)` then gives it its
-  full time; later messages wait. A second warning waits in the outbox, not in memory: it
+  nobody, so it stays saved (in the outbox or as a note) until it can be read. `toast(…, keep = true)` then gives it its
+  full time; later messages wait. A second warning waits there too, not in memory: it
   leaves only when it is really shown (or when Sign out is tapped, which would erase it). Use both for any new warning about money.
 - Signing out erases the outbox, so `signOutSheet()` says how many are waiting and offers
   to send them first. It signs out only if every one was confirmed and the panel is still open.
@@ -214,7 +227,7 @@ other apps' offline copies. `activate` now touches only `kosh-v*` and the old
 2026-12-27.1, "Sign out of this device" cleared them, erasing the other apps' data too,
 and for Kids Attendance with sharing off the phone holds the only copy. `signOut()` now
 removes only keys starting with `kh.`, the prefix of every key Kosh has ever used
-(`cfg`, `fys`, `logs`, `outbox`, `model.*`, `pinv`; in `sessionStorage` `pin` and the
+(`cfg`, `fys`, `logs`, `outbox`, `note.*`, `model.*`, `pinv`; in `sessionStorage` `pin` and the
 old `reloaded`). Any new key must start with `kh.` too. Keep
 both lines at its top: the page lives on until the reload lands. Without `S.pin = null`,
 `keepPin()` saves the PIN again as the page hides (the old sign-out reopened unlocked);
