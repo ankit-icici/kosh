@@ -147,8 +147,8 @@ entry at a time, and each line of it is there for a reason:
   holder may send, or call a `sent` entry unconfirmed: without the lock, that entry may just be
   on its way from the other window. A window that had to wait reads the sheet again first, and
   gives up after 30 s (the other may be frozen); never `steal` the lock.
-- **`sent` is saved twice**: in the outbox, and by `logSent()` in IndexedDB (`kh.sent`, ids and times
-  only). Browsers write localStorage to disk late, so when the whole browser crashed, an outbox from
+- **`sent` is saved twice**: in the outbox, and by `logSent()` in IndexedDB (`kh.sent`: ids, times and
+  sent/confirmed, nothing else). Browsers write localStorage to disk late, so when the whole browser crashed, an outbox from
   before a sync came back looking unsent and was sent again (reproduced 2026-12-28 by killing Chrome
   5 to 30 s after a sync; up to and including build 2026-12-28.1). `checkSentLog()` runs before every
   flush: confirmed entries that came back are dropped, the others are warned about. The log is
@@ -166,9 +166,14 @@ entry at a time, and each line of it is there for a reason:
 - Signing out erases the outbox, so `signOutSheet()` says how many are waiting and offers
   to send them first. It signs out only if every one was confirmed and the panel is still open.
 
-**Known, left on purpose** (as of kosh-v23, December 28, 2026). None of these counts an entry twice:
+**Known, left on purpose** (as of kosh-v23, December 28, 2026). Only the first can count an
+entry twice:
+- If the browser crashes soon after a sync *and* IndexedDB then fails or takes over 3 s to answer, the old
+  outbox can still be sent again: an unreadable log is treated as an empty one.
+- After such a crash, Kosh opened with no signal still shows the entries that came back as waiting, and
+  sign-out calls them "not in your sheet yet", until there is a signal (`checkSentLog()` runs only in a flush).
 - If the whole browser crashes or is killed (not just Kosh closed), what localStorage saved in the last
-  half minute or so can be lost: an online save on its way is then not named at the next open, a finished one may be
+  minute or so can be lost: an online save on its way is then not named at the next open, a finished one may be
   named by mistake, and an entry added offline just before may be gone. Don't "restore" entries from the
   log to fix this: an entry restored by mistake is a double count.
 - Two warnings within 4 s, then Sign out tapped and cancelled, then Kosh locks: the second warning is
