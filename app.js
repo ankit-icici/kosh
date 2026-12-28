@@ -40,7 +40,9 @@ const S = {
   model: null,          // current FY model from the sheet
   fys: store.get('fys', []),
   logs: store.get('logs', []),
-  outbox: store.get('outbox', []),
+  /* Never kept in memory: two Kosh windows can be open at once, and a window's own
+     copy would send, or save over, what the other one has already dealt with. */
+  get outbox() { return store.get('outbox', []); },
   loading: false,
   inflight: 0,          // requests on the wire; an update never reloads under one
   scriptVersion: null,
@@ -137,51 +139,82 @@ async function send(action, params, timeout, isRead, attempts) {
    one later can't double-count. Anything that was sent but not confirmed is
    surfaced to the owner instead of being re-sent. */
 const isOffline = () => navigator.onLine === false;
-function queueWrite(action, params, label) {
-  S.outbox.push({ id: Date.now() + Math.random(), action, params, label, at: new Date().toISOString() });
-  store.set('outbox', S.outbox);
+/* Every change starts from what is saved now. True only if it really was saved: the
+   phone's storage is shared with other apps and can be full. */
+function editOutbox(change) {
+  const next = change(S.outbox);
+  store.set('outbox', next);
+  return JSON.stringify(S.outbox) === JSON.stringify(next);
 }
+const newItem = (item) => ({ id: Date.now() + Math.random(), sent: false, at: new Date().toISOString(), ...item });
+const addItems = (items) => editOutbox((list) => [...list, ...items]);
+const patchItem = (id, patch) => editOutbox((list) => list.map((i) => (i.id === id ? { ...i, ...patch } : i)));
+const dropItems = (ids) => editOutbox((list) => list.filter((i) => !ids.includes(i.id)));
 const entries = (n) => `${n} entr${n > 1 ? 'ies' : 'y'}`;
-const saveOutbox = () => store.set('outbox', S.outbox);
 /* `sent` marks an entry that has gone out without a clean answer. It stays in the
    outbox, never to be sent again, until the owner has been told to check it. */
 const waiting = () => S.outbox.filter((i) => !i.sent);
 /* While PIN.busy, S.pin is one nobody has checked yet (or one being replaced):
    anything sent under it could be refused and use up a wrong try. */
 const canSend = () => !!S.pin && !PIN.busy && !isOffline();
+/* A warning counts as given only if it can be read: unlocked, with the screen on. */
+const canWarn = () => !!S.pin && !PIN.busy && document.visibilityState === 'visible';
+
+/* Only one Kosh window at a time may send the outbox, or call a `sent` entry
+   unconfirmed (it may just be on its way from the other window). The browser frees the
+   lock when a window closes. `fn` is told whether it had to wait for another window. */
+async function alone(fn, wait = true) {
+  if (!navigator.locks) return fn(false);          // very old browser: as if there were one window
+  let got = false;
+  const res = await navigator.locks.request('kh.outbox', { ifAvailable: true },
+    (lock) => { if (lock) { got = true; return fn(false); } });
+  if (got || !wait) return got ? res : false;
+  // another window is sending: queue behind it, but not for ever, it may be stuck
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 30000);
+  try {
+    return await navigator.locks.request('kh.outbox', { signal: ctrl.signal },
+      () => { got = true; clearTimeout(t); return fn(true); });
+  } catch (e) { if (got) throw e; return 'busy'; }
+}
+
 let flushing = null;
-/* Resolves true only when every entry is confirmed in the sheet. */
+/* Resolves true only when every entry is confirmed in the sheet; 'busy' or 'unread'
+   when this window sent nothing (another one is sending, or the sheet doesn't answer). */
 function flushOutbox() {
   if (flushing) return flushing;
   if (!S.outbox.length || !canSend()) return Promise.resolve(!S.outbox.length);
-  return (flushing = sendOutbox().finally(() => { flushing = null; }));
+  return (flushing = alone(sendOutbox).finally(() => { flushing = null; }));
 }
-const drop = (gone) => { S.outbox = S.outbox.filter((i) => !gone.includes(i)); saveOutbox(); };
 const stillWaiting = () => (waiting().length ? `. ${entries(waiting().length)} still waiting` : '');
 /* Names the entries to check, then forgets them. Only when the warning can be read:
-   until then they stay marked, and the next chance warns. */
+   until then they stay marked, and the next chance warns. Call it through alone(). */
 function tellUnsure(lead = '') {
   const unsure = S.outbox.filter((i) => i.sent);
-  if (!unsure.length || !S.pin || PIN.busy || document.visibilityState !== 'visible') return false;
+  if (!unsure.length || !canWarn()) return false;
+  dropItems(unsure.map((i) => i.id));
   toast(lead + 'Couldn’t confirm: ' + unsure.map((i) => i.label + (i.why ? ` (${i.why})` : '')).join(', ') +
-    ' — check the sheet before re-entering' + stillWaiting(), true);
-  drop(unsure);
+    ' — check the sheet before re-entering' + stillWaiting(), true, true);
   return true;
 }
 /* The same outside a flush (during one, a marked entry may just be on its way).
    Needs no signal: an entry that may be in the sheet must not look unsent. */
-const warnUnsure = () => !flushing && tellUnsure();
-async function sendOutbox() {
+const warnUnsure = async () => !flushing && S.outbox.some((i) => i.sent) && alone(() => tellUnsure(), false);
+async function sendOutbox(waited) {
+  // after waiting for another window, the sheet has to answer again before anything goes out
+  if (waited && S.outbox.length && !(await refresh(true))) return 'unread';
   let synced = 0, item;
   // checked before every entry: once Kosh locks or goes offline, the rest stay in the outbox
   while ((item = waiting()[0]) && canSend()) {
-    item.sent = true; saveOutbox();      // saved first: if Kosh is closed now, it isn't sent twice
-    try { await api(item.action, item.params); synced++; drop([item]); }
+    const { id } = item;
+    // saved first: if Kosh is closed now, it isn't sent twice. Not saved, not sent.
+    if (!patchItem(id, { sent: true })) break;
+    try { await api(item.action, item.params); synced++; dropItems([id]); }
     catch (e) {
       // refused for the PIN, which the script checks before touching the sheet: certainly not written
-      if (e.code) { delete item.sent; saveOutbox(); break; }
+      if (e.code) { patchItem(id, { sent: false }); break; }
       // sent, but no clean success: it may have applied, so it is never re-sent
-      if (!e.lost) { item.why = e.message; saveOutbox(); }
+      if (!e.lost) patchItem(id, { why: e.message });
       // no usable reply: make sure the sheet still answers before risking the next one
       else if (!(canSend() && await refresh(true))) break;
     }
@@ -196,12 +229,18 @@ async function sendOutbox() {
 /* Send what is waiting, but only once the sheet has answered: a phone can say it is
    online with no working signal, and an entry sent into that can't be sent again. */
 async function catchUp(asked = false) {
-  if (flushing) return flushing;
-  if (await refresh(true)) return flushOutbox();
-  if (!warnUnsure() && asked && S.pin) toast('Can’t read your sheet right now. Nothing was sent.', true);
+  const res = flushing ? await flushing : await refresh(true) ? await flushOutbox() : 'unread';
+  if (typeof res === 'boolean') return res;
+  if (!(await warnUnsure()) && asked && S.pin) toast(res === 'busy'
+    ? 'Another open Kosh window is still sending. Nothing was sent from this one.'
+    : 'Can’t read your sheet right now. Nothing was sent.', true);
   return false;
 }
 const resume = () => { if (S.outbox.length && S.pin && !PIN.busy) catchUp(); };
+// another window sent or added entries: Home's "waiting to sync" card must not go on showing the old number
+addEventListener('storage', (e) => {
+  if (e.key === 'kh.outbox' && S.pin && /^(#\/?)?$/.test(location.hash)) renderIfCurrent();
+});
 addEventListener('online', resume);
 
 /* ─── data loading ─────────────────────────────────────────────────────── */
@@ -285,16 +324,28 @@ const M = {
   rowSpent: (r) => r.cells.reduce((a, c) => a + (c.v || 0), 0),
 };
 
-const BUILD = '2026-12-27.3';
+const BUILD = '2026-12-28.1';
 
 /* ─── UI primitives: toast + bottom sheet ──────────────────────────────── */
-let toastT;
-function toast(msg, err = false) {
+/* `keep` is for the "Couldn't confirm" warnings, which are shown only once: they stay up
+   for their full time, and whatever comes meanwhile follows. Of the ordinary messages only
+   the latest still matters by then. */
+let toastT, keeping = false, toastNext = [];
+function toast(msg, err = false, keep = false) {
+  if (keeping) {
+    toastNext = [...toastNext.filter((t) => keep || t[2]), [msg, err, keep]];
+    return;
+  }
   const el = $('#toast');
   el.textContent = msg; el.hidden = false;
   el.className = err ? 'err show' : 'show';
+  keeping = keep;
   clearTimeout(toastT);
-  toastT = setTimeout(() => { el.className = ''; setTimeout(() => (el.hidden = true), 350); }, err ? 3800 : 2000);
+  toastT = setTimeout(() => {
+    keeping = false;
+    if (toastNext.length) return toast(...toastNext.shift());
+    el.className = ''; toastT = setTimeout(() => (el.hidden = true), 350);
+  }, err ? 3800 : 2000);
 }
 
 let sheetOpen = false, sheetCloseT, backPending = false;
@@ -1071,8 +1122,8 @@ function confirmSheet({ title, body, danger = 'Remove', onYes }) {
 
 /* Entries still waiting exist only on this phone, and signing out erases them:
    say how many, and offer to send them first. */
-function signOutSheet() {
-  warnUnsure();
+async function signOutSheet() {
+  await warnUnsure();
   const n = S.outbox.length;
   if (!n) return confirmSheet({
     title: 'Sign out of this device?',
@@ -1131,13 +1182,22 @@ function fyPickerSheet() {
 /* ─── write helpers ────────────────────────────────────────────────────── */
 
 /* A write was sent but not cleanly confirmed — it may or may not be in the
-   sheet. Show the sheet's real state and tell the owner; never re-send. */
+   sheet. Show the sheet's real state and tell the owner; never re-send.
+   It is noted in the outbox first, already marked `sent` so nothing can ever send it:
+   if the screen is off, Kosh is locked or gets closed, tellUnsure() warns later. */
 async function unconfirmed(what, tail = '') {
+  const note = newItem({ label: what, sent: true, why: tail.trim() });
+  const noted = addItems([note]);
   toast('Checking the sheet…');
   const reread = await refresh(true);
+  if (noted) {
+    // can't be read now, or tellUnsure() has already said it
+    if (!canWarn() || !S.outbox.some((i) => i.id === note.id)) return;
+    dropItems([note.id]);
+  }
   toast((reread
     ? `Couldn’t confirm ${what} — showing the sheet now. Check it before re-entering.`
-    : `Couldn’t confirm ${what} and can’t reach the sheet. Check it before re-entering.`) + tail, true);
+    : `Couldn’t confirm ${what} and can’t reach the sheet. Check it before re-entering.`) + tail, true, true);
 }
 
 /* amount writes: optimistic. Queued to the outbox only when the phone is
@@ -1146,13 +1206,14 @@ async function unconfirmed(what, tail = '') {
    the outbox alongside it, and online are sent only once it is confirmed. */
 async function submitWrite(action, params, label, optimistic, follow = []) {
   closeSheet();
-  optimistic?.();
   if (isOffline()) {
-    queueWrite(action, params, label);
-    follow.forEach((f) => queueWrite(f.action, f.params, f.label));
+    if (!addItems([{ action, params, label }, ...follow].map(newItem)))
+      return toast(`Couldn’t save “${label}”: this phone’s storage is full. Add it again once you’re online.`, true, true);
+    optimistic?.();
     toast('Offline — queued, will sync later');
     return renderIfCurrent();
   }
+  optimistic?.();
   renderIfCurrent();
   toast('Saving…');
   const tail = follow.length ? ' The note wasn’t saved.' : '';
@@ -1161,8 +1222,8 @@ async function submitWrite(action, params, label, optimistic, follow = []) {
     res = await api(action, params);
   } catch (e) {
     if (e.lost) return unconfirmed(`“${label}”`, tail);
-    // the script refused before touching the cell
-    if (/token|formula|holds text|Bad|Unknown|required|section|moved/i.test(String(e.message))) {
+    // the script refused before touching the cell (if nobody can read that now, it is kept for later)
+    if (canWarn() && /token|formula|holds text|Bad|Unknown|required|section|moved/i.test(String(e.message))) {
       toast(tail ? e.message.replace(/[.\s]*$/, '.') + tail : e.message, true); return refresh(true);
     }
     return unconfirmed(`“${label}” (${e.message})`, tail);
@@ -1173,9 +1234,10 @@ async function submitWrite(action, params, label, optimistic, follow = []) {
   }
   const added = (res?.filled?.length ? ` · added ${res.filled.join(', ')} totals to your sheet` : '') +
                 (res?.removed?.length ? ` · removed ${res.removed.join(', ')} formulas (no entries)` : '');
-  toast(failed.length
+  if (failed.length && !canWarn()) addItems(failed.map((l) => newItem({ label: `the ${l}`, sent: true })));
+  else toast(failed.length
     ? `Saved “${label}”, but couldn’t confirm the ${failed.join(', ')} — open the cell and check it`
-    : 'Saved ✓' + added, failed.length > 0);
+    : 'Saved ✓' + added, failed.length > 0, failed.length > 0);
   const warn = res?.warnings?.length ? res.warnings.join(' · ') : '';
   const reread = await refresh(true);
   if (!reread) toast('Saved — but couldn’t re-read the sheet, so other totals may be out of date', true);
@@ -1314,7 +1376,7 @@ if ('serviceWorker' in navigator) {
   let reloading = false;
   const reloadWhenIdle = () => {
     if (reloading) return;
-    if (sheetOpen || S.inflight) return setTimeout(reloadWhenIdle, 1500);
+    if (sheetOpen || S.inflight || keeping) return setTimeout(reloadWhenIdle, 1500);
     reloading = true; location.reload();
   };
   navigator.serviceWorker.addEventListener('controllerchange', () => {

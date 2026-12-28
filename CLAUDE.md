@@ -102,7 +102,9 @@ the script can hold its lock for 20 s and cold-start on top, so the client can
 give up *after* the cell was written. The offline outbox therefore holds only
 writes made while `navigator.onLine` was false — they never left the phone.
 Anything sent but not cleanly confirmed is reported ("Couldn't confirm …") and
-the sheet re-read; it is never queued or re-sent, including during a flush.
+the sheet re-read; it is never re-sent, including during a flush. `unconfirmed()` does note
+an online write in the outbox, but already marked `sent`, which nothing ever sends: it is
+only there so the warning survives a dark screen, a lock or a closed app.
 
 **The other half: an entry that never left the phone must never be dropped.** Up to
 and including build 2026-12-27.2 a lock in the middle of a flush threw the unsent rest away as
@@ -122,8 +124,19 @@ entry at a time, and each line of it is there for a reason:
   working signal, and every entry sent into that is lost.
 - `pinUnchecked()`: a PIN being checked sits in `S.pin` but must not open a screen, be
   remembered by `keepPin()` or read the sheet. All three used to happen.
-- Known gap: each open Kosh window has its own copy of the outbox in memory, so two
-  windows open at once can both send it (reproduced 2026-12-27, not fixed).
+- **Two Kosh windows can be open at once** (a browser tab beside the home-screen app). Up to
+  and including build 2026-12-27.3 each kept its own copy of the outbox, so both sent it (every
+  entry counted twice) and one could wipe an entry added in the other. Now `S.outbox` is
+  read from storage every time (never cache it, or an item of it; change it only through
+  `editOutbox()`), and `alone()` holds a browser lock, `kh.outbox`, for the whole flush. Only its
+  holder may send, or call a `sent` entry unconfirmed: without the lock, that entry may just be
+  on its way from the other window. A window that had to wait reads the sheet again first, and
+  gives up after 30 s (the other may be frozen); never `steal` the lock.
+- An entry whose `sent` mark can't be saved is not sent. New items carry `sent: false`, so marking
+  one makes the text shorter and works even when the storage shared by all the apps is full.
+- `canWarn()`: a "Couldn't confirm" shown with the screen off or on the lock screen is shown to
+  nobody, so it stays in the outbox until it can be read. `toast(…, keep = true)` then gives it its
+  full time; later messages wait. Use both for any new warning about money.
 - Signing out erases the outbox, so `signOutSheet()` says how many are waiting and offers
   to send them first. It signs out only if every one was confirmed and the panel is still open.
 
